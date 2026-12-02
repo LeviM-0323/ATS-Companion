@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { createConnection } from 'node:net';
 import { createBridgeServer } from '../src/server.mjs';
-import { createTelemetryReceiver } from '../src/telemetry.mjs';
+import { createTelemetryReceiver, getTelemetrySocketPath } from '../src/telemetry.mjs';
 
 const token = 'test-device-token';
 let receiver;
@@ -33,6 +33,23 @@ after(async () => {
     }),
     receiver.close(),
   ]);
+});
+
+test('Linux telemetry uses a shared socket path when XDG_RUNTIME_DIR is isolated', {
+  skip: process.platform !== 'linux',
+}, () => {
+  const previousRuntimeDirectory = process.env.XDG_RUNTIME_DIR;
+  process.env.XDG_RUNTIME_DIR = '/run/user/1000';
+
+  try {
+    assert.equal(
+      getTelemetrySocketPath(),
+      `/tmp/ats-companion-${process.getuid()}/telemetry.sock`,
+    );
+  } finally {
+    if (previousRuntimeDirectory === undefined) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = previousRuntimeDirectory;
+  }
 });
 
 test('snapshot reports unavailable until valid telemetry arrives', async () => {
@@ -73,19 +90,29 @@ test('telemetry pipe normalizes SDK values into the mobile snapshot units', asyn
     })}\n`,
   );
 
-  const response = await fetch(`${baseUrl}/api/v1/snapshot`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(response.status, 200);
-  const snapshot = await response.json();
-  assert.equal(snapshot.mode, 'live');
-  assert.equal(snapshot.truck.speedMph, 62.14);
-  assert.equal(snapshot.truck.fuelGallons, 26.42);
-  assert.equal(snapshot.truck.fuelCapacityGallons, 132.09);
-  assert.equal(snapshot.truck.odometerMiles, 621.37);
-  assert.equal(snapshot.job.remainingMiles, 100);
-  assert.equal(snapshot.job.estimatedTimeMinutes, 60);
-  pipe.destroy();
+  try {
+    let response;
+    const deadline = Date.now() + 1000;
+    do {
+      response = await fetch(`${baseUrl}/api/v1/snapshot`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status !== 503) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+
+    assert.equal(response.status, 200);
+    const snapshot = await response.json();
+    assert.equal(snapshot.mode, 'live');
+    assert.equal(snapshot.truck.speedMph, 62.14);
+    assert.equal(snapshot.truck.fuelGallons, 26.42);
+    assert.equal(snapshot.truck.fuelCapacityGallons, 132.09);
+    assert.equal(snapshot.truck.odometerMiles, 621.37);
+    assert.equal(snapshot.job.remainingMiles, 100);
+    assert.equal(snapshot.job.estimatedTimeMinutes, 60);
+  } finally {
+    pipe.destroy();
+  }
 });
 
 test('telemetry receiver rejects unknown protocol versions', async () => {

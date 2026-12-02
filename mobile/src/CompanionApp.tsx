@@ -1,7 +1,6 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as SecureStore from 'expo-secure-store';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -15,38 +14,10 @@ import {
 import type { StyleProp, ViewStyle } from 'react-native';
 import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-
-type Snapshot = {
-  mode: 'demo' | 'live';
-  capturedAt: string;
-  game: {
-    connected: boolean;
-    paused: boolean;
-  };
-  truck: {
-    make: string;
-    model: string;
-    speedMph: number;
-    gear: string;
-    fuelGallons: number;
-    fuelCapacityGallons: number;
-    engineRpm: number;
-    odometerMiles: number;
-  };
-  job: {
-    cargo: string;
-    origin: string;
-    destination: string;
-    remainingMiles: number;
-    estimatedTimeMinutes: number;
-  } | null;
-};
+import { parsePairingPayload, type PairingPayload } from './bridge/contracts';
+import { useBridgeSession } from './bridge/useBridgeSession';
 
 export type Tab = 'drive' | 'job' | 'truck' | 'setup';
-type Connection = 'disconnected' | 'connecting' | 'connected' | 'error';
-type DeviceCredential = { deviceId: string; token: string; bridgeUrl: string };
-type PairingPayload = { version: 1; bridgeUrl: string; code: string };
-const CREDENTIAL_KEY = 'ats-companion.device-credential';
 
 export function isTab(value: unknown): value is Tab {
   return value === 'drive' || value === 'job' || value === 'truck' || value === 'setup';
@@ -59,31 +30,6 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'setup', label: 'BRIDGE' },
 ];
 
-function isSnapshot(value: unknown): value is Snapshot {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Partial<Snapshot>;
-  return (
-    (candidate.mode === 'demo' || candidate.mode === 'live') &&
-    typeof candidate.capturedAt === 'string' &&
-    typeof candidate.game?.connected === 'boolean' &&
-    typeof candidate.game?.paused === 'boolean' &&
-    typeof candidate.truck?.make === 'string' &&
-    typeof candidate.truck?.model === 'string' &&
-    typeof candidate.truck?.speedMph === 'number' &&
-    typeof candidate.truck?.gear === 'string' &&
-    typeof candidate.truck?.fuelGallons === 'number' &&
-    typeof candidate.truck?.fuelCapacityGallons === 'number' &&
-    typeof candidate.truck?.engineRpm === 'number' &&
-    typeof candidate.truck?.odometerMiles === 'number' &&
-    (candidate.job === null ||
-      (typeof candidate.job?.cargo === 'string' &&
-        typeof candidate.job?.origin === 'string' &&
-        typeof candidate.job?.destination === 'string' &&
-        typeof candidate.job?.remainingMiles === 'number' &&
-        typeof candidate.job?.estimatedTimeMinutes === 'number'))
-  );
-}
-
 function formatDuration(minutes: number) {
   const hours = Math.floor(minutes / 60);
   const remainder = minutes % 60;
@@ -94,249 +40,34 @@ export function CompanionApp({ tab }: { tab: Tab }) {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const wideLayout = width >= 760;
-  const [bridgeUrl, setBridgeUrl] = useState('');
-  const [token, setToken] = useState('');
-  const [manualCode, setManualCode] = useState('');
-  const [polling, setPolling] = useState(false);
-  const [connection, setConnection] = useState<Connection>('disconnected');
-  const [connectionMessage, setConnectionMessage] = useState('');
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [stale, setStale] = useState(false);
-  const [staleAgeSeconds, setStaleAgeSeconds] = useState(0);
-  const [pairing, setPairing] = useState(false);
+  const {
+    bridgeUrl,
+    setBridgeUrl,
+    paired,
+    manualCode,
+    setManualCode,
+    connection,
+    connectionMessage,
+    setConnectionMessage,
+    snapshot,
+    stale,
+    staleAgeSeconds,
+    pairing,
+    pairWithCode,
+    disconnect,
+  } = useBridgeSession();
   const [scannerVisible, setScannerVisible] = useState(false);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
-  const snapshotRef = useRef<Snapshot | null>(null);
   const handledScan = useRef(false);
   const navigateTo = (nextTab: Tab) =>
     router.replace({ pathname: '/[tab]', params: { tab: nextTab } });
-
-  useEffect(() => {
-    if (!stale || !snapshot) return;
-    const interval = setInterval(() => {
-      setStaleAgeSeconds(
-        Math.max(0, Math.floor((Date.now() - Date.parse(snapshot.capturedAt)) / 1000)),
-      );
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [snapshot, stale]);
-
-  useEffect(() => {
-    let active = true;
-    SecureStore.getItemAsync(CREDENTIAL_KEY)
-      .then((serialized) => {
-        if (!serialized || !active) return;
-        const saved: unknown = JSON.parse(serialized);
-        if (
-          !saved ||
-          typeof saved !== 'object' ||
-          !('deviceId' in saved) ||
-          typeof saved.deviceId !== 'string' ||
-          !('token' in saved) ||
-          typeof saved.token !== 'string' ||
-          !('bridgeUrl' in saved) ||
-          typeof saved.bridgeUrl !== 'string'
-        ) {
-          throw new Error('Saved bridge credentials are invalid. Pair this device again.');
-        }
-        const credential = saved as DeviceCredential;
-        setBridgeUrl(credential.bridgeUrl);
-        setToken(credential.token);
-        setPolling(true);
-        setConnection('connecting');
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          setConnection('error');
-          setConnectionMessage(
-            error instanceof Error ? error.message : 'Saved device credentials could not be loaded.',
-          );
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!polling) return;
-
-    let active = true;
-    let timeout: ReturnType<typeof setTimeout>;
-    let controller: AbortController | undefined;
-
-    const poll = async () => {
-      const baseUrl = bridgeUrl.trim().replace(/\/+$/, '');
-      if (!/^http:\/\/[^/]+$/i.test(baseUrl)) {
-        setConnection('error');
-        setConnectionMessage('Enter the bridge address, including http:// and its port.');
-      } else if (!token.trim()) {
-        setConnection('error');
-        setConnectionMessage('Enter the pairing token shown in the bridge window.');
-      } else {
-        setConnection((current) => (current === 'connected' ? current : 'connecting'));
-        controller = new AbortController();
-        const requestTimeout = setTimeout(() => controller?.abort(), 4000);
-        try {
-          const response = await fetch(`${baseUrl}/api/v1/snapshot`, {
-            headers: { Authorization: `Bearer ${token.trim()}` },
-            signal: controller.signal,
-          });
-          const body: unknown = await response.json();
-
-          if (!response.ok) {
-            const message =
-              body && typeof body === 'object' && 'error' in body
-                ? (body as { error?: { message?: string } }).error?.message
-                : undefined;
-            throw new Error(message || `Bridge returned HTTP ${response.status}.`);
-          }
-          if (!isSnapshot(body)) {
-            throw new Error('The bridge returned telemetry in an unsupported format.');
-          }
-
-          if (active) {
-            snapshotRef.current = body;
-            setSnapshot(body);
-            setStale(false);
-            setStaleAgeSeconds(0);
-            setConnection('connected');
-            setConnectionMessage('');
-          }
-        } catch (error) {
-          if (active) {
-            const lastSnapshot = snapshotRef.current;
-            setStale(lastSnapshot !== null);
-            if (lastSnapshot) {
-              setStaleAgeSeconds(
-                Math.max(0, Math.floor((Date.now() - Date.parse(lastSnapshot.capturedAt)) / 1000)),
-              );
-            }
-            setConnection('error');
-            setConnectionMessage(
-              error instanceof Error
-                ? error.name === 'AbortError'
-                  ? 'The bridge did not respond in time.'
-                  : error.message
-                : 'Could not reach the bridge.',
-            );
-          }
-        } finally {
-          clearTimeout(requestTimeout);
-        }
-      }
-
-      if (active) timeout = setTimeout(poll, 2000);
-    };
-
-    void poll();
-    return () => {
-      active = false;
-      clearTimeout(timeout);
-      controller?.abort();
-    };
-  }, [bridgeUrl, polling, token]);
-
-  const pairWithCode = async (targetBridgeUrl: string, pairingCode: string) => {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(targetBridgeUrl.trim().replace(/\/+$/, ''));
-    } catch {
-      throw new Error('Enter the bridge address shown on the Windows setup page.');
-    }
-    if (
-      parsedUrl.protocol !== 'http:' ||
-      !parsedUrl.hostname ||
-      parsedUrl.username ||
-      parsedUrl.password ||
-      parsedUrl.pathname !== '/' ||
-      parsedUrl.search ||
-      parsedUrl.hash
-    ) {
-      throw new Error('Use the local http:// bridge address shown on the Windows setup page.');
-    }
-    const code = pairingCode.trim().toUpperCase();
-    if (!/^[23456789A-HJ-NP-Z]{8}$/.test(code)) {
-      throw new Error('Enter the eight-character code shown below the QR code.');
-    }
-
-    setPairing(true);
-    setConnectionMessage('');
-    try {
-      const response = await fetch(`${parsedUrl.origin}/api/v1/pair`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, name: 'ATS Companion mobile' }),
-      });
-      const body: unknown = await response.json();
-      if (!response.ok) {
-        const message =
-          body && typeof body === 'object' && 'error' in body
-            ? (body as { error?: { message?: string } }).error?.message
-            : undefined;
-        throw new Error(message || `Pairing failed (HTTP ${response.status}).`);
-      }
-      if (
-        !body ||
-        typeof body !== 'object' ||
-        !('deviceId' in body) ||
-        typeof body.deviceId !== 'string' ||
-        !('token' in body) ||
-        typeof body.token !== 'string'
-      ) {
-        throw new Error('The bridge returned an invalid device credential.');
-      }
-
-      const nextCredential: DeviceCredential = {
-        bridgeUrl: parsedUrl.origin,
-        deviceId: body.deviceId,
-        token: body.token,
-      };
-      try {
-        await SecureStore.setItemAsync(CREDENTIAL_KEY, JSON.stringify(nextCredential));
-      } catch (storageError) {
-        try {
-          const revocation = await fetch(`${nextCredential.bridgeUrl}/api/v1/pairing`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${nextCredential.token}` },
-          });
-          if (!revocation.ok) throw new Error(`HTTP ${revocation.status}`);
-        } catch (revocationError) {
-          console.error('Could not revoke a device after secure storage failed:', revocationError);
-        }
-        throw storageError;
-      }
-
-      setBridgeUrl(nextCredential.bridgeUrl);
-      setToken(nextCredential.token);
-      setPolling(true);
-      setConnection('connecting');
-      setManualCode('');
-      setScannerVisible(false);
-    } finally {
-      setPairing(false);
-    }
-  };
 
   const handleQrScanned = ({ data }: { data: string }) => {
     if (handledScan.current) return;
     handledScan.current = true;
     let payload: PairingPayload;
     try {
-      const parsed: unknown = JSON.parse(data);
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        !('version' in parsed) ||
-        parsed.version !== 1 ||
-        !('bridgeUrl' in parsed) ||
-        typeof parsed.bridgeUrl !== 'string' ||
-        !('code' in parsed) ||
-        typeof parsed.code !== 'string'
-      ) {
-        throw new Error('This QR code is not an ATS Companion pairing code.');
-      }
-      payload = parsed as PairingPayload;
+      payload = parsePairingPayload(data);
     } catch (error) {
       setConnectionMessage(error instanceof Error ? error.message : 'Could not read the pairing QR.');
       handledScan.current = false;
@@ -363,32 +94,6 @@ export function CompanionApp({ tab }: { tab: Tab }) {
     setConnectionMessage('');
   };
 
-  const disconnect = async () => {
-    if (!token || !bridgeUrl) return;
-    try {
-      const response = await fetch(`${bridgeUrl}/api/v1/pairing`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!response.ok && response.status !== 401) {
-        throw new Error(`The bridge could not revoke this device (HTTP ${response.status}).`);
-      }
-      await SecureStore.deleteItemAsync(CREDENTIAL_KEY);
-      setPolling(false);
-      setToken('');
-      setConnection('disconnected');
-      setConnectionMessage('');
-      setSnapshot(null);
-      snapshotRef.current = null;
-      setStale(false);
-      setStaleAgeSeconds(0);
-    } catch (error) {
-      setConnectionMessage(
-        error instanceof Error ? error.message : 'Could not revoke this device from the bridge.',
-      );
-    }
-  };
-
   const connectManually = () => {
     void pairWithCode(bridgeUrl, manualCode).catch((error: unknown) => {
       setConnectionMessage(error instanceof Error ? error.message : 'Pairing failed.');
@@ -397,6 +102,8 @@ export function CompanionApp({ tab }: { tab: Tab }) {
 
   const connectionLabel = stale
     ? 'STALE DATA'
+    : connection === 'waiting'
+      ? 'WAITING FOR TELEMETRY'
     : connection === 'connected'
       ? snapshot?.mode === 'demo'
         ? 'DEMO DATA'
@@ -457,7 +164,9 @@ export function CompanionApp({ tab }: { tab: Tab }) {
                 <Text style={styles.mutedText}>
                   {snapshot?.game.connected
                     ? `${snapshot.truck.make} ${snapshot.truck.model}`
-                    : 'Connect the Windows bridge to see your live truck and job.'}
+                    : connection === 'waiting'
+                      ? 'The bridge is connected, but ATS has not sent a fresh game snapshot yet.'
+                      : 'Connect the PC bridge to see your live truck and job.'}
                 </Text>
                 {!snapshot?.game.connected && (
                   <ActionButton label="SET UP BRIDGE" onPress={() => navigateTo('setup')} />
@@ -622,9 +331,9 @@ export function CompanionApp({ tab }: { tab: Tab }) {
 
         {tab === 'setup' && (
           <>
-            <SectionHeading eyebrow="LOCAL CONNECTION" title="Windows bridge" />
+            <SectionHeading eyebrow="LOCAL CONNECTION" title="PC bridge" />
             <Panel>
-              {token ? (
+              {paired ? (
                 <>
                   <Text style={styles.cardTitle}>Paired to your PC</Text>
                   <Text style={styles.mutedText}>{bridgeUrl}</Text>
@@ -637,7 +346,7 @@ export function CompanionApp({ tab }: { tab: Tab }) {
                 <>
                   <Text style={styles.cardTitle}>Connect to your PC</Text>
                   <Text style={[styles.mutedText, styles.setupCopy]}>
-                    Open the bridge setup page on your Windows PC. Scan its QR code or enter the
+                    Open the bridge setup page on your PC. Scan its QR code or enter the
                     short code below. Pairing is remembered securely on this device.
                   </Text>
                   <ActionButton
@@ -680,7 +389,10 @@ export function CompanionApp({ tab }: { tab: Tab }) {
                 </>
               )}
               {connectionMessage !== '' && (
-                <Text accessibilityRole="alert" style={styles.errorMessage}>
+                <Text
+                  accessibilityRole="alert"
+                  style={connection === 'waiting' ? styles.mutedText : styles.errorMessage}
+                >
                   {connectionMessage}
                 </Text>
               )}
@@ -688,12 +400,10 @@ export function CompanionApp({ tab }: { tab: Tab }) {
             <Panel style={styles.instructionsPanel}>
               <Text style={styles.cardEyebrow}>FIRST TIME?</Text>
               <Text style={styles.instructionText}>
-                Start the bridge on the Windows PC. Its local setup page opens automatically and
-                displays a one-time QR code. Install the SCS telemetry plugin to read live ATS data.
+                Start the ATS Companion bridge on your PC. Its local setup page displays a one-time
+                QR code. Install the SCS telemetry plugin and restart ATS to read live game data.
               </Text>
-              <Text style={styles.command}>
-                cd windows-bridge{'\n'}npm start{'\n'}npm run setup:plugin
-              </Text>
+              <Text style={styles.command}>See the README for platform-specific setup instructions.</Text>
             </Panel>
             <Text style={styles.networkNote}>
               Keep the bridge on a trusted private network. Do not expose its port to the internet.
@@ -994,13 +704,7 @@ const styles = StyleSheet.create({
     alignItems: 'stretch',
     paddingHorizontal: 8,
   },
-  tab: {
-    minHeight: 48,
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
+  tab: { minHeight: 48, flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 },
   tabLabel: { color: colors.subtle, fontSize: 10, fontWeight: '800', letterSpacing: 1 },
   activeTabLabel: { color: colors.accent },
   tabIndicator: { height: 2, width: 24, backgroundColor: 'transparent' },
